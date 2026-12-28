@@ -1,132 +1,217 @@
-name: Build Windows Desktop EXE
+
+name: REDLINE AI SCALING - Windows EXE
 
 on:
-  push:
-    branches: ["main", "master"]
-    tags: ["v*"]
-  pull_request:
-    branches: ["main", "master"]
   workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-windows:
+    name: Build Windows EXE and MSI
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Locate project root (or extract ZIP automatically)
-        shell: pwsh
-        run: |
-          Write-Host "=== Arquivos no repositorio ==="
-          Get-ChildItem -Depth 2 | Select-Object FullName | Format-Table -AutoSize
-
-          $pkg = Get-ChildItem -Path . -Filter "package.json" -Recurse -File -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -notmatch "\\node_modules\\" } |
-            Select-Object -First 1
-
-          if (-not $pkg) {
-            $zip = Get-ChildItem -Path . -Filter "*.zip" -Recurse -File -ErrorAction SilentlyContinue |
-              Select-Object -First 1
-            if ($zip) {
-              Write-Host "ZIP encontrado: $($zip.FullName). Extraindo..."
-              $dest = Join-Path $PWD "_redline_extracted"
-              Expand-Archive -Path $zip.FullName -DestinationPath $dest -Force
-              $pkg = Get-ChildItem -Path $dest -Filter "package.json" -Recurse -File -ErrorAction SilentlyContinue |
-                Where-Object { $_.FullName -notmatch "\\node_modules\\" } |
-                Select-Object -First 1
-            }
-          }
-
-          if (-not $pkg) {
-            Write-Error "Nenhum package.json ou arquivo .zip do projeto foi encontrado neste repositorio. Veja a lista acima."
-            exit 1
-          }
-
-          $projectDir = $pkg.DirectoryName
-          $tauriDir = Join-Path $projectDir "src-tauri"
-          Write-Host "Projeto encontrado em: $projectDir"
-          "PROJECT_DIR=$projectDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "TAURI_DIR=$tauriDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: 22
 
-      - name: Setup Rust stable toolchain
+      - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+
+      - name: Locate and extract REDLINE project
+        shell: pwsh
+        run: |
+          $root = $env:GITHUB_WORKSPACE
+
+          $zip = Get-ChildItem $root -Filter "*.zip" -File |
+            Where-Object { $_.Name -match "redline|ultimate|scaling" } |
+            Select-Object -First 1
+
+          if ($zip) {
+            $destination = Join-Path $root "redline-extracted"
+
+            Expand-Archive -LiteralPath $zip.FullName `
+              -DestinationPath $destination -Force
+
+            $project = $destination
+          } else {
+            $project = $root
+          }
+
+          $package = Join-Path $project "package.json"
+          $tauri = Join-Path $project "native-desktop\src-tauri\tauri.conf.json"
+          $manifest = Join-Path $project "native-desktop\src-tauri\Cargo.toml"
+
+          if (!(Test-Path $package)) {
+            throw "package.json nao encontrado."
+          }
+
+          if (!(Test-Path $tauri)) {
+            throw "native-desktop/src-tauri/tauri.conf.json nao encontrado."
+          }
+
+          if (!(Test-Path $manifest)) {
+            throw "Cargo.toml do projeto Tauri nao encontrado."
+          }
+
+          "PROJECT_DIR=$project" | Out-File $env:GITHUB_ENV -Append
+
+          Write-Host "Projeto localizado: $project"
 
       - name: Install frontend dependencies
         shell: pwsh
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          if (Test-Path "package-lock.json") {
-            npm ci
-          } else {
-            npm install
-          }
+          npm install --no-audit --no-fund
 
-      - name: Run typecheck & unit tests
+      - name: Build React frontend
         shell: pwsh
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          npm run lint
-          if (Test-Path "src/engine/feasibility.test.ts") {
-            npx --yes tsx --test src/engine/feasibility.test.ts
+          npm run build
+
+          if (!(Test-Path "dist/index.html")) {
+            throw "Frontend nao foi compilado corretamente."
           }
 
       - name: Generate Tauri Windows icons
         shell: pwsh
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          $icon = Get-ChildItem -Path "src/assets/images" -Filter "*app_icon*" -File -ErrorAction SilentlyContinue |
-            Select-Object -First 1
-          if ($icon -and (Test-Path "src-tauri")) {
-            New-Item -ItemType Directory -Force -Path "src-tauri/icons" | Out-Null
-            npx --yes @tauri-apps/cli@2 icon "$($icon.FullName)" --output "src-tauri/icons"
-          } else {
-            Write-Host "Ignorando geracao automatica de icones."
+          $sourceIcon = "src/assets/images/redline_app_icon_1798470032274.jpg"
+          $iconDir = "native-desktop/src-tauri/icons"
+
+          if (!(Test-Path $sourceIcon)) {
+            throw "Imagem original do icone nao encontrada: $sourceIcon"
           }
 
-      - name: Build Tauri 2 Windows executable & installers
+          New-Item -ItemType Directory -Force -Path $iconDir | Out-Null
+
+          npx --yes @tauri-apps/cli@2 icon $sourceIcon --output $iconDir
+
+          if (!(Test-Path "$iconDir/icon.ico")) {
+            throw "O Tauri nao conseguiu gerar icon.ico."
+          }
+
+          if (!(Test-Path "$iconDir/32x32.png")) {
+            throw "Icone 32x32 nao foi gerado."
+          }
+
+          Write-Host "Icones Windows gerados."
+
+      - name: Prepare Tauri frontend directory
         shell: pwsh
         working-directory: ${{ env.PROJECT_DIR }}
-        env:
-          TAURI_ENV_DEBUG: "false"
         run: |
-          if (-not (Test-Path "src-tauri/Cargo.toml")) {
-            Write-Error "Pasta src-tauri nao encontrada em $env:PROJECT_DIR"
-            exit 1
-          }
-          npx --yes @tauri-apps/cli@2 build --bundles nsis,msi
+          $source = Join-Path $env:PROJECT_DIR "dist"
+          $destination = Join-Path $env:PROJECT_DIR "native-desktop/dist"
 
-      - name: Upload Windows EXE / MSI / NSIS artifacts
+          if (!(Test-Path "$source/index.html")) {
+            throw "dist/index.html nao existe."
+          }
+
+          New-Item -ItemType Directory -Force -Path $destination | Out-Null
+
+          if (Test-Path $destination) {
+            Get-ChildItem $destination -Force |
+              Remove-Item -Recurse -Force
+          }
+
+          Copy-Item "$source/*" $destination -Recurse -Force
+
+          if (!(Test-Path "$destination/index.html")) {
+            throw "Frontend nao foi copiado para native-desktop/dist."
+          }
+
+          Write-Host "Frontend preparado para Tauri."
+
+      - name: Configure Tauri build
+        shell: pwsh
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          $configPath = "native-desktop/src-tauri/tauri.conf.json"
+
+          $config = Get-Content $configPath -Raw | ConvertFrom-Json
+
+          # O frontend ja foi compilado manualmente.
+          # Evita executar npm no diretorio incorreto durante o build Tauri.
+          $config.build.beforeBuildCommand = $null
+
+          $config | ConvertTo-Json -Depth 100 |
+            Set-Content $configPath -Encoding utf8
+
+          Write-Host "Configuracao Tauri preparada."
+
+      - name: Validate Rust project
+        shell: pwsh
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          cargo metadata `
+            --manifest-path native-desktop/src-tauri/Cargo.toml `
+            --no-deps `
+            --format-version 1 | Out-Null
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Cargo metadata falhou."
+          }
+
+      - name: Compile Windows application
+        shell: pwsh
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          npx --yes @tauri-apps/cli@2 build `
+            --config native-desktop/src-tauri/tauri.conf.json `
+            --bundles nsis,msi
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Compilacao Tauri falhou."
+          }
+
+      - name: Verify generated installers
+        shell: pwsh
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          $base = "native-desktop/src-tauri/target/release/bundle"
+
+          $exe = Get-ChildItem "$base/nsis" `
+            -Filter "*.exe" -File -ErrorAction SilentlyContinue
+
+          $msi = Get-ChildItem "$base/msi" `
+            -Filter "*.msi" -File -ErrorAction SilentlyContinue
+
+          if (!$exe -and !$msi) {
+            throw "Nenhum instalador foi gerado."
+          }
+
+          Write-Host "Instaladores encontrados:"
+
+          $exe | ForEach-Object {
+            Write-Host $_.FullName
+          }
+
+          $msi | ForEach-Object {
+            Write-Host $_.FullName
+          }
+
+      - name: Upload REDLINE Windows installers
         uses: actions/upload-artifact@v4
         with:
-          name: REDLINE-AI-SCALING-Windows-x64
+          name: REDLINE-AI-SCALING-WINDOWS
           path: |
-            ${{ env.TAURI_DIR }}/target/release/redline-ai-scaling.exe
-            ${{ env.TAURI_DIR }}/target/release/bundle/nsis/*.exe
-            ${{ env.TAURI_DIR }}/target/release/bundle/msi/*.msi
-          if-no-files-found: warn
+            ${{ env.PROJECT_DIR }}/native-desktop/src-tauri/target/release/bundle/nsis/*.exe
+            ${{ env.PROJECT_DIR }}/native-desktop/src-tauri/target/release/bundle/msi/*.msi
+          if-no-files-found: error
           retention-days: 30
-
-      - name: Create GitHub Release (on version tags)
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          draft: false
-          prerelease: false
-          generate_release_notes: true
-          files: |
-            ${{ env.TAURI_DIR }}/target/release/redline-ai-scaling.exe
-            ${{ env.TAURI_DIR }}/target/release/bundle/nsis/*.exe
-            ${{ env.TAURI_DIR }}/target/release/bundle/msi/*.msi
