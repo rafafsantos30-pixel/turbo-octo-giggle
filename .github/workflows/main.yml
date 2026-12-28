@@ -50,6 +50,20 @@ jobs:
 
           $projectDir = $pkg.DirectoryName
           $tauriDir = Join-Path $projectDir "src-tauri"
+          if (-not (Test-Path (Join-Path $tauriDir "Cargo.toml"))) {
+            $nestedTauri = Join-Path $projectDir "native-desktop\src-tauri"
+            if (Test-Path (Join-Path $nestedTauri "Cargo.toml")) {
+              Write-Host "Encontrado native-desktop/src-tauri. Copiando para src-tauri..."
+              Copy-Item -Path $nestedTauri -Destination $tauriDir -Recurse -Force
+            }
+          }
+          $shadersDir = Join-Path $projectDir "shaders"
+          if (-not (Test-Path $shadersDir)) {
+            $nestedShaders = Join-Path $projectDir "native-desktop\shaders"
+            if (Test-Path $nestedShaders) {
+              Copy-Item -Path $nestedShaders -Destination $shadersDir -Recurse -Force
+            }
+          }
           Write-Host "Projeto encontrado em: $projectDir"
           "PROJECT_DIR=$projectDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "TAURI_DIR=$tauriDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
